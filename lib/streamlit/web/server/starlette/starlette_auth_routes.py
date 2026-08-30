@@ -162,7 +162,10 @@ def _get_cookie_path() -> str:
 
 
 async def _set_auth_cookie(
-    response: Response, user_info: dict[str, Any], tokens: dict[str, Any]
+    response: Response,
+    request: Request,
+    user_info: dict[str, Any],
+    tokens: dict[str, Any],
 ) -> None:
     """Set the auth cookies with signed user info and tokens.
 
@@ -174,6 +177,14 @@ async def _set_auth_cookie(
         _set_single_cookie(response, cookie_name, value)
 
     _delete_legacy_root_auth_cookies(response)
+
+    # A previous login may have left more chunks than this one writes. They
+    # carry a valid signature, so the invalid-cookie cleanup never removes
+    # them, and they would be sent on every request until they expire. Delete
+    # them first; the chunks we rewrite are set again below and win, because
+    # the browser applies the last value for a cookie name.
+    for auth_cookie_name in _AUTH_COOKIE_NAMES:
+        _delete_chunk_siblings(response, request, auth_cookie_name)
 
     cookie_attr_size = _get_auth_cookie_attribute_size()
     set_cookie_with_chunks(
@@ -282,7 +293,13 @@ def _clear_single_auth_cookie_and_chunks(
     can no longer be decoded to read its chunk count.
     """
     _delete_cookie_at_current_and_legacy_paths(response, cookie_name)
+    _delete_chunk_siblings(response, request, cookie_name)
 
+
+def _delete_chunk_siblings(
+    response: Response, request: Request, cookie_name: str
+) -> None:
+    """Delete the ``{cookie_name}_<n>`` chunk siblings sent with the request."""
     # The `.isdigit()` check matches only numeric chunk siblings, so clearing
     # `_streamlit_user` does not accidentally delete the separate
     # `_streamlit_user_tokens` cookie (or its `_streamlit_user_tokens_<n>`
@@ -608,15 +625,16 @@ async def _auth_callback(request: Request, base_url: str) -> Response:
 
     user = token.get("userinfo") or {}
 
-    # Clear any invalid/stale auth cookies (e.g. orphaned chunks from an old
-    # cookie format) before writing the fresh cookies below, so leftover state
-    # cannot interfere with the new login.
+    # Clear auth cookies that can no longer be decoded (e.g. signed with a
+    # rotated secret) before writing the fresh cookies below, so leftover state
+    # cannot interfere with the new login. Stale chunks of cookies that are
+    # still valid are cleared by `_set_auth_cookie` itself.
     response = await _redirect_to_base_clearing_invalid_cookies(request, base_url)
 
     cookie_value = dict(user, origin=origin, is_logged_in=True, provider=provider)
     tokens = {k: token[k] for k in ["id_token", "access_token"] if k in token}
     if user:
-        await _set_auth_cookie(response, cookie_value, tokens)
+        await _set_auth_cookie(response, request, cookie_value, tokens)
     else:  # pragma: no cover - error path
         _LOGGER.error(
             "OAuth provider '%s' did not return user information during callback.",

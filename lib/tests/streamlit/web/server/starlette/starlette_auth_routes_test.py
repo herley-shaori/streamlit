@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import hashlib
 from http.cookies import SimpleCookie
 from typing import Any
 from unittest.mock import MagicMock
@@ -446,6 +447,77 @@ def test_auth_callback_sets_signed_cookie(monkeypatch: pytest.MonkeyPatch) -> No
         assert '"is_logged_in": true' in payload.lower()
 
 
+def _patch_callback_with_userinfo(
+    monkeypatch: pytest.MonkeyPatch, userinfo: dict[str, Any]
+) -> None:
+    """Patch the callback flow so the provider returns the given user info."""
+
+    class _DummyClient:
+        async def authorize_access_token(self, request: Any) -> dict[str, Any]:
+            return {"userinfo": userinfo}
+
+    monkeypatch.setattr(
+        starlette_auth_routes,
+        "_create_oauth_client",
+        lambda provider: (_DummyClient(), "/redirect"),
+    )
+    monkeypatch.setattr(
+        starlette_auth_routes,
+        "_get_provider_by_state",
+        lambda request, state: "default",
+    )
+    monkeypatch.setattr(
+        starlette_auth_routes,
+        "_get_origin_from_secrets",
+        lambda: "http://testserver",
+    )
+
+
+def _user_cookie_chunk_names(client: TestClient) -> list[str]:
+    """Return the ``_streamlit_user_<n>`` chunk cookies held by the client."""
+    chunk_prefix = f"{USER_COOKIE_NAME}_"
+    return sorted(
+        name
+        for name in client.cookies
+        if name.startswith(chunk_prefix) and name[len(chunk_prefix) :].isdigit()
+    )
+
+
+@patch_config_options({"server.cookieSecret": "test-secret"})
+def test_callback_clears_orphaned_chunks_from_previous_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a login needing fewer chunks clears the previous login's leftovers.
+
+    Chunk siblings written by an earlier login carry a valid signature, so the
+    invalid-cookie cleanup never removes them. Left in place, they stay in the
+    browser for the whole cookie lifetime and are sent on every request, which
+    can push request headers past the limits of a proxy in front of the app.
+    """
+    # itsdangerous compresses the payload before signing, so the claim needs
+    # incompressible values for the cookie to actually require chunking.
+    large_claim = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(100)]
+
+    app = Starlette(routes=create_auth_routes(""))
+    with TestClient(app) as client:
+        _patch_callback_with_userinfo(
+            monkeypatch, {"email": "user@example.com", "groups": large_claim}
+        )
+        client.get("/oauth2callback?state=abc", follow_redirects=False)
+        assert _user_cookie_chunk_names(client), (
+            "expected the large payload to be split into chunk cookies"
+        )
+
+        # Log in again from the same browser, this time with a payload small
+        # enough to fit into a single cookie.
+        _patch_callback_with_userinfo(
+            monkeypatch, {"email": "user@example.com", "groups": large_claim[:1]}
+        )
+        client.get("/oauth2callback?state=abc", follow_redirects=False)
+
+        assert _user_cookie_chunk_names(client) == []
+
+
 def test_login_initializes_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that login endpoint initializes a session for OAuth flow."""
     captured_session: dict[str, Any] | None = None
@@ -834,6 +906,7 @@ class TestAuthCookieFlags:
             asyncio.run(
                 starlette_auth_routes._set_auth_cookie(
                     response,
+                    Request({"type": "http", "headers": []}),
                     {"email": "user@example.com"},
                     {"access_token": "token"},
                 )
